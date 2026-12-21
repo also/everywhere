@@ -247,7 +247,7 @@ export default async function (argv: Args) {
         }
         if (!recOrigin.has(recordingId)) recOrigin.set(recordingId, new Set());
         recOrigin.get(recordingId)!.add(src.path);
-        const mapped = { ...m, recording_id: recordingId };
+        const mapped: Row = { ...m, recording_id: recordingId };
         const existing = q.member.get(m.file_id as string) as Row | undefined;
         if (existing) {
           for (const c of [
