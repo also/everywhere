@@ -1,5 +1,6 @@
 // Exploration database. Close to the schema in the "Video file and recording
 // IDs" spec, plus a few columns that only exist to help explore cameras.
+import fs from 'fs';
 import { DatabaseSync } from 'node:sqlite';
 
 const SCHEMA = `
@@ -85,7 +86,15 @@ CREATE TABLE IF NOT EXISTS file_relation (
 CREATE INDEX IF NOT EXISTS file_pair_key ON file (pair_key);
 `;
 
-export function openDb(path: string) {
+// Opening a path that doesn't exist would silently start a new, empty
+// catalogue (for example in a fresh worktree's data/), so that takes an
+// explicit `create`. There should be one database per catalogue.
+export function openDb(path: string, { create = false } = {}) {
+  if (!create && !fs.existsSync(path)) {
+    throw new Error(
+      `no database at ${path}. Pass --db with the existing catalogue (see "Where things live" in tools/videodb/README.md), or --create to start a new one.`
+    );
+  }
   const db = new DatabaseSync(path);
   db.exec('PRAGMA foreign_keys = ON');
   db.exec(SCHEMA);

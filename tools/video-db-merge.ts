@@ -64,7 +64,7 @@ export default async function (argv: Args) {
     })
     .sort((a, b) => (a.first < b.first ? -1 : 1));
 
-  const db = openDb(out);
+  const db = openDb(out, { create: true });
   console.log(`out: ${out}`);
   const fileColumns = (
     db.prepare('PRAGMA table_info(file)').all() as { name: string }[]

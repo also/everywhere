@@ -1,6 +1,6 @@
 // Explore camera files into a SQLite database.
 //
-//   node tools video-db [--db path] [--limit n] [--files-from list] [--exclude-from list] <file or directory>...
+//   node tools video-db [--db path] [--create] [--limit n] [--files-from list] [--exclude-from list]... <file or directory>...
 //
 // Each new file gets a file ID, a metadata scan, and checks against the camera
 // profiles in tools/video/profiles.ts. The run stops at the first file that
@@ -115,9 +115,10 @@ const CLOCK_DRIFT_S = 15 * 60;
 type Args = {
   _: (string | number)[];
   db?: string;
+  create?: boolean | string;
   limit?: number;
   'files-from'?: string;
-  'exclude-from'?: string;
+  'exclude-from'?: string | string[];
 };
 
 // Absolute path prefixes to leave out, one per line; blank lines and lines
@@ -210,7 +211,10 @@ export default async function (argv: Args) {
   const dbPath =
     argv.db ?? path.join(getConfig().dataDir, 'video-explore.sqlite');
   const limit = argv.limit ?? Infinity;
-  const db = openDb(dbPath);
+  // minimist doesn't know --create is a flag, so `--create <dir>` takes the
+  // dir as its value: give it back to the inputs.
+  if (typeof argv.create === 'string') argv._.unshift(argv.create);
+  const db = openDb(dbPath, { create: argv.create !== undefined });
   console.log(`db: ${dbPath}`);
 
   const q = {
@@ -267,9 +271,9 @@ export default async function (argv: Args) {
   };
 
   const skipped = new Map<string, number>();
-  const excludes = argv['exclude-from']
-    ? readExcludes(argv['exclude-from'])
-    : [];
+  // --exclude-from can be given more than once (the permanent list plus the
+  // held-back one)
+  const excludes = [argv['exclude-from'] ?? []].flat().flatMap(readExcludes);
   const excluded = { files: 0 };
   const counts = { added: 0, duplicate: 0, incomplete: 0, known: 0 };
   const started = Date.now();
@@ -282,7 +286,7 @@ export default async function (argv: Args) {
   }
   if (!inputs.length) {
     throw new Error(
-      'usage: video-db [--db path] [--limit n] [--files-from list] [--exclude-from list] <file or directory>...'
+      'usage: video-db [--db path] [--create] [--limit n] [--files-from list] [--exclude-from list]... <file or directory>...'
     );
   }
 
