@@ -92,7 +92,7 @@ CREATE INDEX IF NOT EXISTS file_pair_key ON file (pair_key);
 export function openDb(path: string, { create = false } = {}) {
   if (!create && !fs.existsSync(path)) {
     throw new Error(
-      `no database at ${path}. Pass --db with the existing catalogue (see "Where things live" in tools/videodb/README.md), or --create to start a new one.`
+      `no database at ${path}. Pass --db with the existing catalogue, or --create to start a new one.`
     );
   }
   const db = new DatabaseSync(path);
