@@ -1,6 +1,6 @@
 # video-db
 
-Builds a SQLite catalogue of camera footage: GoPro, Garmin Varia RCT715 and DJI drones. It gives every file a stable ID, groups chapters into recordings, links proxies (LRV, GLV, LRF) and sidecars (DJI SRT) to their chapters, and works out when and where each file starts.
+Builds a SQLite catalogue of camera footage: GoPro, Garmin Varia RCT715, DJI drones and the Insta360 X6. It gives every file a stable ID, groups chapters into recordings, links proxies (LRV, GLV, LRF) and sidecars (DJI SRT) to their chapters, and works out when and where each file starts.
 
 It doubles as an exploration tool. It **stops on any file it doesn't fully understand**, such as an unknown camera, firmware or box layout, or a time that doesn't line up. Someone has to look at the file before the run goes on. The stops are the point: they are how the profiles and checks were built up, and they keep the database trustworthy.
 
@@ -61,7 +61,8 @@ Copy the closest existing profile and adjust it from the stop output, then check
   - HERO3+: MUID;
   - HERO5 and HERO7: GUMI;
   - HERO9, MAX and HERO11: MUID (GUMI changes per chapter on some HERO9 firmware);
-  - HERO13: CPID in the udta GPMF, with `chapterKey: 'CPIN'`.
+  - HERO13: CPID in the udta GPMF, with `chapterKey: 'CPIN'`;
+  - Insta360 X6: `SEGMENT`, the camera serial and the recording's first segment, both from the trailer (see below).
 
   Confirm it by importing a multi-chapter recording. The recording checks stop if chapters don't share the key, or if a key is shared by chapters that aren't back to back.
 
@@ -71,11 +72,22 @@ Copy the closest existing profile and adjust it from the stop output, then check
   - `CAME` for udta CAME;
   - `MUID-prefix` for older GoPros;
   - `garmin-unit`;
+  - `insta360-serial`;
   - `none` for drones.
 - **`files`**: one rule per extension, with the name prefixes (`GX`, `GH`, `GOPR`/`GP`, `GL`, …), moov position and track signature.
 - Models without a link key (Varia, DJI) pair their proxy and sidecar by directory and name (`pairBy: 'directory'`) or by name and `mvhd` time.
 
-GoPro models still missing: HERO4, HERO6, HERO8, HERO10, HERO12, Session and Fusion. Drones still missing: the Mavic Pro. The filename parser (`parseCameraName`) already handles `GOPRnnnn`, `GPccnnnn`, `G[HXLS]ccnnnn`, `DJI_nnnn` and `GRM[NES]nnnn`. Other naming schemes need a case there.
+GoPro models still missing: HERO4, HERO6, HERO8, HERO10, HERO12, Session and Fusion. Drones still missing: the Mavic Pro. The filename parser (`parseCameraName`) already handles `GOPRnnnn`, `GPccnnnn`, `G[HXLS]ccnnnn`, `DJI_nnnn`, `GRM[NES]nnnn` and Insta360's `VID_`/`LRV_date_time_ll_nnn`. Other naming schemes need a case there.
+
+## Insta360
+
+An `.insv` or `.lrv` is an MP4 followed by zero padding and an `inst` box holding Insta360's trailer (`insta360.ts`). The trailer has the serial, model, firmware, the start in local time and in UTC (ms), GPS rows, and which recording the file belongs to. What the X6 does:
+
+- One file per segment, with both lenses in it (two HEVC tracks); no `_10_` files. A long recording is cut into ~30-minute segments, and each segment gets its own name (its own time and number). The trailer names the recording's first segment and this one's index, so chapters link by that. The stored `file_number` is the first segment's name, because the camera's numbers restart whenever the card is emptied.
+- Each `VID_…_00_nnn.insv` has an `LRV_…_01_nnn.lrv` proxy with the same time and number. It carries the same trailer, with an odd segment index, so it pairs with its chapter by link key and chapter, as on a GoPro.
+- `mvhd` is each segment's own start in UTC, but it can be up to 2 s either side of the trailer's start, and rounds differently in a VID and its LRV. `camera_start` is the trailer's start instead (`cameraStart: 'insta360'`). The trailer's local time (the filename's) gives `camera_local_start` and the zone.
+- GPS rows aren't tied to the video's timeline: a later segment's rows begin ~30 s before it starts, and a short clip can have only a stale fix from before it. So `start_utc` stays null. `start_lat`/`start_lon` come from the first valid row at or after the start (if it's within 10 s), and `clock_valid` says whether the start falls within the rows' span, give or take 15 minutes. `©xyz` and the XMP `uuid` box are only there when there was a fix at the start.
+- The Insta360 phone app keeps copies of camera files in its `Documents/DCIM/<model>/Camera01`. They're the same content (same file IDs) as the card's files, so they add nothing but extra locations.
 
 ## Files
 
@@ -86,6 +98,7 @@ GoPro models still missing: HERO4, HERO6, HERO8, HERO10, HERO12, Session and Fus
 - `profiles.ts`: camera profiles and `checkFile`.
 - `garmin.ts`: Varia header, model and unit boxes.
 - `dji.ts`: DJI writer tag and SRT sidecar parsing.
+- `insta360.ts`: the Insta360 trailer: directory table, camera info record and GPS rows.
 - `accepted.ts`: per-file accepted problems.
 - `db.ts`: schema.
 

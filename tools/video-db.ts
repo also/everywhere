@@ -30,12 +30,16 @@ import {
   PROFILES,
   Profile,
   cameraKeyValue,
+  cameraStartOf,
   checkFile,
   findProfile,
-  linkKeyValue,
+  firmwareOf,
+  insta360LocalStart,
+  linkKeyOf,
   mvhdClock,
   mvhdTime,
   parseCameraName,
+  resolveName,
 } from './videodb/profiles';
 import { garminInfo, isRecoveredClip } from './videodb/garmin';
 import {
@@ -68,12 +72,25 @@ const GPS_CONTIGUITY_S = 3;
 // GPS9 and GPSU file start times should agree to within this many seconds
 const GPS_SOURCES_S = 2;
 
-// where the camera was at the start: a locked GoPro GPS fix, or the first
-// position in a DJI SRT
+// an Insta360's first GPS row after its start counts as where it started if
+// it's this close (seen: under 1s; later rows mean the fix came late)
+const INSTA360_GPS_START_S = 10;
+
+// where the camera was at the start: a locked GoPro GPS fix, the Insta360
+// GPS row at the start, or the first position in a DJI SRT
 export function startPosition(
   scan: Scan,
   srt: SrtSummary | null
 ): { lat: number; lon: number } | null {
+  const insta = scan.insta360;
+  const at = insta?.gps?.atStart;
+  if (
+    at &&
+    insta.info?.startUtc &&
+    Date.parse(at.utc) - Date.parse(insta.info.startUtc) <=
+      INSTA360_GPS_START_S * 1000
+  )
+    return { lat: at.lat, lon: at.lon };
   if (scan.gps?.gps9Lock?.lat != null)
     return { lat: scan.gps.gps9Lock.lat, lon: scan.gps.gps9Lock.lon! };
   if (scan.gps?.lockLat != null)
@@ -83,17 +100,41 @@ export function startPosition(
 }
 
 // GPS start of the file: GPS9 where the camera writes it (ms precision, a fix
-// per row), else the first locked GPSU
+// per row), else the first locked GPSU. Insta360 GPS rows aren't tied to the
+// video's timeline (a later segment's begin ~30s before it), so none there.
 function gpsStart(gps: GpsInfo | null): string | null {
   if (!gps) return null;
   return gps.gps9Lock?.fileStartUtc ?? gpsuFileStart(gps);
 }
 
-// the first GPS time and its fix, locked or not
-function gpsFirst(gps: GpsInfo | null): {
+// Does an Insta360's clock agree with GPS? Its start should fall within the
+// span of its GPS rows, give or take CLOCK_DRIFT_S (rows begin up to ~2.5 min
+// early and can end minutes early when the fix is lost). null: no valid rows.
+export function insta360ClockValid(scan: Scan): 0 | 1 | null {
+  const gps = scan.insta360?.gps;
+  const start = scan.insta360?.info?.startUtc;
+  if (!gps?.valid || !gps.first || !gps.last || !start) return null;
+  const t = Date.parse(start);
+  const outside = Math.max(
+    Date.parse(gps.first) - t,
+    t - Date.parse(gps.last),
+    0
+  );
+  return outside <= CLOCK_DRIFT_S * 1000 ? 1 : 0;
+}
+
+// the first GPS time and its fix, locked or not. Insta360 rows say only
+// valid or void, so no fix there.
+function gpsFirst(scan: Scan): {
   gps_first_utc: string | null;
   gps_first_fix: number | null;
 } {
+  if (scan.insta360)
+    return {
+      gps_first_utc: scan.insta360.gps?.first ?? null,
+      gps_first_fix: null,
+    };
+  const gps = scan.gps;
   if (gps?.gps9First) {
     return {
       gps_first_utc: gps.gps9First.utc,
@@ -301,7 +342,7 @@ export default async function (argv: Args) {
       const t0 = Date.now();
       const basename = path.basename(file);
       const ext = path.extname(file).toLowerCase();
-      const name = parseCameraName(basename);
+      let name = parseCameraName(basename);
       const fd = fs.openSync(file, 'r');
       try {
         const st = fs.fstatSync(fd);
@@ -451,9 +492,9 @@ export default async function (argv: Args) {
               clip_type: name?.clipType ?? null,
               profile: profile?.id ?? null,
               camera_key: cameraKey,
-              firmware: scan.udta.FIRM ?? null,
+              firmware: firmwareOf(scan),
               brand: scan.ftyp?.major ?? null,
-              camera_start: scan.mvhd?.created ?? null,
+              camera_start: cameraStartOf(profile, scan),
               duration_s: scan.mvhd?.durationS ?? null,
               has_gpmf: 0,
               meta: JSON.stringify({ name, stat: { mtime, birthtime }, scan }),
@@ -469,6 +510,8 @@ export default async function (argv: Args) {
         }
 
         const { profile, rule, problems } = checkFile(scan, ext, name, hints);
+        // chapter and recording from inside the file, where the name lacks them
+        name = resolveName(profile, scan, name);
         const sidecars: PairRow[] = [];
         let linkKey: string | null = null;
         let cameraKey: string | null = null;
@@ -480,12 +523,12 @@ export default async function (argv: Args) {
         if (profile && rule && name) {
           cameraKey = cameraKeyValue(profile, scan);
           const self: ChapterTimes = {
-            camera_start: scan.mvhd?.created ?? null,
+            camera_start: cameraStartOf(profile, scan),
             duration_s: scan.mvhd?.durationS ?? 0,
             start_utc: gpsStart(scan.gps),
           };
           if (profile.linkKey) {
-            linkKey = `gopro-${profile.linkKey.toLowerCase()}:${linkKeyValue(profile, scan)}`;
+            linkKey = linkKeyOf(profile, scan);
             // a chapter and its proxy share the link key and chapter number
             pairKey = `${linkKey}#${name.chapter}`;
             rec = q.recording.get(linkKey) as typeof rec;
@@ -588,7 +631,7 @@ export default async function (argv: Args) {
         }
 
         const video = scan.tracks.find((t) => t.handler === 'vide');
-        const cameraStart = scan.mvhd?.created ?? null;
+        const cameraStart = cameraStartOf(profile, scan);
         const clock = mvhdClock(profile);
         const durationS = scan.mvhd?.durationS ?? null;
         const startUtc = gpsStart(scan.gps);
@@ -604,9 +647,10 @@ export default async function (argv: Args) {
         // (HERO11, HERO13), or the local time in the Garmin header (rounded).
         const tzon = udtaGpmfValue(scan, 'TZON');
         // local wall time the camera writes beside mvhd: the Garmin header,
-        // or the first entry of a DJI SRT
+        // the first entry of a DJI SRT, or the Insta360 trailer
         const garminLocal = garminInfo(scan)?.headerLocal;
-        const cameraLocalStart = garminLocal ?? hints.srt?.firstLocal ?? null;
+        const cameraLocalStart =
+          garminLocal ?? hints.srt?.firstLocal ?? insta360LocalStart(scan);
         const utcOffsetMin =
           clock === 'local'
             ? clockOffsetS === null
@@ -629,12 +673,14 @@ export default async function (argv: Args) {
           cameraStart &&
           (profile.resetDates ?? []).some((d) => cameraStart.startsWith(d))
             ? 0
-            : clockDriftS === null
-              ? null
-              : Math.abs(clockDriftS) <= CLOCK_DRIFT_S &&
-                  (clock === 'utc' || Math.abs(utcOffsetMin!) <= 14 * 60)
-                ? 1
-                : 0;
+            : scan.insta360
+              ? insta360ClockValid(scan)
+              : clockDriftS === null
+                ? null
+                : Math.abs(clockDriftS) <= CLOCK_DRIFT_S &&
+                    (clock === 'utc' || Math.abs(utcOffsetMin!) <= 14 * 60)
+                  ? 1
+                  : 0;
         // only meaningful when mvhd is this chapter's own start
         const mtimeMinusEnd =
           cameraStart && durationS !== null && ownStart
@@ -666,7 +712,7 @@ export default async function (argv: Args) {
             profile: profile.id,
             camera_key: cameraKey,
             pair_key: pairKey,
-            firmware: scan.udta.FIRM ?? null,
+            firmware: firmwareOf(scan),
             brand: scan.ftyp?.major ?? null,
             camera_start: cameraStart,
             camera_clock: clock,
@@ -674,7 +720,7 @@ export default async function (argv: Args) {
               clock === 'utc' && cameraStart ? `${cameraStart}Z` : null,
             duration_s: durationS,
             start_utc: startUtc,
-            ...gpsFirst(scan.gps),
+            ...gpsFirst(scan),
             clock_offset_s: clockOffsetS,
             utc_offset_min: utcOffsetMin,
             clock_drift_s: clockDriftS,
@@ -724,11 +770,15 @@ export default async function (argv: Args) {
         });
         counts.added++;
 
-        const gps = scan.gps
-          ? scan.gps.lockGpsu
-            ? `gps ${startUtc}`
-            : `gps no lock in ${scan.gps.samplesScanned}`
-          : 'no gps';
+        const gps = scan.insta360
+          ? scan.insta360.gps?.valid
+            ? `gps ${scan.insta360.gps.valid} rows${startPos ? '' : ', none at start'}`
+            : 'no gps'
+          : scan.gps
+            ? scan.gps.lockGpsu
+              ? `gps ${startUtc}`
+              : `gps no lock in ${scan.gps.samplesScanned}`
+            : 'no gps';
         console.log(
           [
             'add ',
@@ -961,7 +1011,7 @@ function stop(
   for (const p of problems) console.log(`  - ${p}`);
   if (scan) {
     console.log('\nobserved (profile-ready):');
-    console.log(`  firmware:  ${JSON.stringify(scan.udta.FIRM ?? null)}`);
+    console.log(`  firmware:  ${JSON.stringify(firmwareOf(scan))}`);
     console.log(`  udtaKeys:  ${JSON.stringify(scan.udtaKeys)}`);
     console.log(`  moov:      '${scan.moovPosition}'`);
     console.log(`  tracks:    ${JSON.stringify(trackSignature(scan))}`);
@@ -976,6 +1026,11 @@ function stop(
     console.log(
       `  writer:    ${JSON.stringify(scan.udtaMeta['©too'] ?? null)}`
     );
+    if (scan.insta360) {
+      const { gps, ...trailer } = scan.insta360;
+      console.log(`  insta360:  ${JSON.stringify(trailer)}`);
+      console.log(`  insta360 gps: ${JSON.stringify(gps)}`);
+    }
     console.log('\nscan:');
     const { tracks, ...rest } = scan;
     console.log(JSON.stringify(rest, null, 1));

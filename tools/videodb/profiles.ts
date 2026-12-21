@@ -7,6 +7,7 @@
 import { Scan, trackSignature, udtaGpmfValue } from './mp4-scan';
 import { garminInfo } from './garmin';
 import { djiWriter, SrtSummary } from './dji';
+import { insta360LocalIso } from './insta360';
 
 export type FileRule = {
   // chapter: part of a recording; proxy: low-res copy of a chapter (LRV);
@@ -24,7 +25,7 @@ export type FileRule = {
 export type Profile = {
   id: string;
   model: string;
-  // GoPro: exact udta FIRM values seen and accepted
+  // exact firmware values seen and accepted: GoPro udta FIRM, Insta360 trailer
   firmware: string[];
   // Garmin: model name in the GarminModel uuid box
   garminModel?: string;
@@ -33,18 +34,24 @@ export type Profile = {
   djiWriter?: string;
   // DJI: the SRT sidecar layouts a video may have ('none': no SRT)
   srt?: ('framecnt' | 'srtcnt' | 'none')[];
+  // Insta360: the model and trailer version in the trailer (firmware is
+  // matched against `firmware`)
+  insta360Model?: string;
+  insta360Trailer?: number[];
   // udta children in file order, 'free' excluded
   udtaKeys: string[];
   // udta children that may be missing (e.g. ©xyz needs a GPS fix at start)
   udtaOptional?: string[];
   // the value shared by every chapter of a recording: a udta child (GUMI,
-  // MUID) or a udta GPMF key (CPID)
-  linkKey?: 'GUMI' | 'MUID' | 'CPID';
+  // MUID), a udta GPMF key (CPID), or the Insta360 trailer's first segment
+  // (SEGMENT: the camera serial and the name of the recording's first file)
+  linkKey?: 'GUMI' | 'MUID' | 'CPID' | 'SEGMENT';
   // udta GPMF key holding the 1-based chapter number, checked against the name
   chapterKey?: 'CPIN';
   // where the camera body's identity comes from
   // ('none': the files carry no camera serial, e.g. DJI drones)
-  cameraKey: 'CAME' | 'MUID-prefix' | 'garmin-unit' | 'none';
+  cameraKey:
+    'CAME' | 'MUID-prefix' | 'garmin-unit' | 'insta360-serial' | 'none';
   // without a link key, how a chapter finds its proxy and sidecar: by camera,
   // name and mvhd time (default), or by folder and name (cameras with no
   // serial or no mvhd time)
@@ -64,6 +71,11 @@ export type Profile = {
   // (HERO11 and later). 'local': the camera's local time with no zone (HERO9
   // and earlier).
   mvhdClock?: 'utc' | 'local';
+  // Where camera_start comes from. Default 'mvhd'. 'insta360': the trailer's
+  // UTC start in ms; the X6's mvhd is the same clock but 2s either side of it
+  // (rounded differently in first and later segments, and in a VID and its
+  // LRV), too coarse for the chapter contiguity check.
+  cameraStart?: 'mvhd' | 'insta360';
   // camera_start prefixes the clock falls back to after a reset
   resetDates?: string[];
   // Garmin: the GarminGPS box must be present with no records, or be replaced
@@ -78,7 +90,51 @@ export type Profile = {
 export const mvhdTime = (p: Profile) => p.mvhdTime ?? 'recording';
 export const mvhdClock = (p: Profile) => p.mvhdClock ?? 'utc';
 
+// how far the X6's mvhd may be from the trailer's start (seen: 1.9s)
+const INSTA360_MVHD_S = 2.5;
+
 export const PROFILES: Profile[] = [
+  {
+    // 360 camera. One file per recording segment, both lenses in it (two
+    // HEVC tracks); no _10_ second-lens files. Segments of a long recording
+    // are ~30 min, and each gets its own name (time and number); the trailer
+    // names the recording's first segment and this one's index. Each VID has
+    // an LRV proxy with the same time and number.
+    id: 'insta360-x6',
+    model: 'Insta360 X6',
+    firmware: ['v1.3.59'],
+    insta360Model: 'Insta360 X6',
+    insta360Trailer: [3],
+    // meta: an empty ilst. mcrc: 12 bytes. ©xyz and the XMP uuid after moov
+    // are only there with a GPS fix at the start.
+    udtaKeys: ['meta', 'mcrc', '©xyz'],
+    udtaOptional: ['©xyz'],
+    linkKey: 'SEGMENT',
+    cameraKey: 'insta360-serial',
+    gpmf: false,
+    // mvhd is each segment's own start, in UTC; the trailer's local time
+    // (the filename's) gives the zone
+    mvhdTime: 'chapter',
+    cameraStart: 'insta360',
+    files: {
+      // 3840x3840 at 29.97 or 1920x1920 at 59.94 per lens
+      '.insv': {
+        role: 'chapter',
+        kind: 'spherical',
+        prefixes: ['VID_00'],
+        moov: ['middle'],
+        tracks: ['vide:hvc1 vide:hvc1 soun:mp4a'],
+      },
+      // 2048x1024 equirectangular, with the same trailer as its VID
+      '.lrv': {
+        role: 'proxy',
+        kind: 'proxy',
+        prefixes: ['LRV_01'],
+        moov: ['middle'],
+        tracks: ['vide:hvc1 soun:mp4a'],
+      },
+    },
+  },
   {
     id: 'garmin-varia-rct715',
     model: 'Garmin Varia RCT715',
@@ -548,6 +604,8 @@ export type CameraName = {
   fileNumber: string;
   // Garmin: loop | event | saved
   clipType?: string;
+  // Insta360: the filename's local time, YYYYMMDDhhmmss
+  localTime?: string;
 };
 
 const GARMIN_CLIP: Record<string, string> = {
@@ -560,6 +618,18 @@ const GARMIN_CLIP: Record<string, string> = {
 // HERO6+:      G[HXLS]ccnnnn (chapter cc)
 export function parseCameraName(basename: string): CameraName | null {
   const stem = basename.replace(/\.[^.]*$/, '');
+  // Insta360: VID_date_time_ll_nnn (ll: 00 both lenses, 01 LRV proxy). The
+  // chapter and recording come from the trailer (resolveName); until then
+  // this is chapter 1 of its own number.
+  const i = /^(VID|LRV)_(\d{8})_(\d{6})_(\d{2})_(\d{3})$/.exec(stem);
+  if (i)
+    return {
+      cameraName: stem,
+      prefix: `${i[1]}_${i[4]}`,
+      chapter: 1,
+      fileNumber: i[5],
+      localTime: i[2] + i[3],
+    };
   // DJI drones: DJI_nnnn
   const d = /^DJI_(\d{4})$/.exec(stem);
   if (d)
@@ -603,6 +673,12 @@ export type Hints = {
 };
 
 export function findProfile(scan: Scan, hints: Hints = {}) {
+  const insta = scan.insta360?.info;
+  if (insta?.model) {
+    const same = PROFILES.filter((p) => p.insta360Model === insta.model);
+    const profile = same.find((p) => p.firmware.includes(insta.firmware ?? ''));
+    return { profile, family: profile ? undefined : same[0] };
+  }
   const writer = djiWriter(scan);
   if (writer && !scan.udta.FIRM && !garminInfo(scan)) {
     const srt = hints.srt ? (hints.srt.format ?? 'unknown') : 'none';
@@ -637,8 +713,69 @@ export function findProfile(scan: Scan, hints: Hints = {}) {
 
 const isZero = (hex: string | undefined) => !hex || /^0*$/.test(hex);
 
-export function linkKeyValue(profile: Profile, scan: Scan) {
+// the camera's firmware version: GoPro udta FIRM, or the Insta360 trailer's
+export function firmwareOf(scan: Scan): string | null {
+  return scan.udta.FIRM ?? scan.insta360?.info?.firmware ?? null;
+}
+
+// the Insta360 recording's first segment, from the trailer: its stem
+// ("VID_20261206_150636_00_006") and the parts of its name
+function insta360First(scan: Scan) {
+  const first = scan.insta360?.info?.segment?.first;
+  const m =
+    first &&
+    /^\/DCIM\/Camera\d+\/(VID_(\d{8})_(\d{6})_00_(\d{3}))\.insv$/.exec(first);
+  return m ? { stem: m[1], localTime: m[2] + m[3], number: m[4] } : null;
+}
+
+// the link key as stored in recording.link_key
+export function linkKeyOf(profile: Profile, scan: Scan): string | null {
   if (!profile.linkKey) return null;
+  if (profile.linkKey === 'SEGMENT') {
+    const serial = scan.insta360?.info?.serial;
+    const first = insta360First(scan);
+    return serial && first ? `insta360-segment:${serial}:${first.stem}` : null;
+  }
+  return `gopro-${profile.linkKey.toLowerCase()}:${linkKeyValue(profile, scan)}`;
+}
+
+// The name with what the file itself says about its place in a recording.
+// Insta360: the chapter is the trailer's segment index, and the "file
+// number" shared by a recording's chapters is its first segment's stem (the
+// camera's own numbers restart when the card is emptied, and each segment
+// has its own).
+export function resolveName(
+  profile: Profile | undefined,
+  scan: Scan,
+  name: CameraName | null
+): CameraName | null {
+  if (!name || profile?.linkKey !== 'SEGMENT') return name;
+  const seg = scan.insta360?.info?.segment;
+  const first = insta360First(scan);
+  if (!seg || !first) return name;
+  return {
+    ...name,
+    chapter: Math.floor(seg.code / 2) + 1,
+    fileNumber: first.stem,
+  };
+}
+
+// when the file started by the camera's clock, as written (no zone)
+export function cameraStartOf(profile: Profile | undefined, scan: Scan) {
+  if (profile?.cameraStart === 'insta360') {
+    const t = scan.insta360?.info?.startUtc;
+    return t ? t.replace(/Z$/, '') : null;
+  }
+  return scan.mvhd?.created ?? null;
+}
+
+// the local wall time an Insta360 writes beside its UTC start
+export function insta360LocalStart(scan: Scan) {
+  return insta360LocalIso(scan.insta360?.info?.localStart ?? null);
+}
+
+export function linkKeyValue(profile: Profile, scan: Scan) {
+  if (!profile.linkKey || profile.linkKey === 'SEGMENT') return null;
   if (profile.linkKey === 'CPID') {
     const v = udtaGpmfValue(scan, 'CPID');
     if (!Array.isArray(v)) return null;
@@ -653,6 +790,10 @@ export function linkKeyValue(profile: Profile, scan: Scan) {
 
 export function cameraKeyValue(profile: Profile, scan: Scan) {
   if (profile.cameraKey === 'none') return null;
+  if (profile.cameraKey === 'insta360-serial') {
+    const serial = scan.insta360?.info?.serial;
+    return serial ? `insta360:${serial}` : null;
+  }
   if (profile.cameraKey === 'garmin-unit') {
     const unit = garminInfo(scan)?.unitId;
     return unit ? `garmin:${unit}` : null;
@@ -672,12 +813,13 @@ export function checkFile(
   hints: Hints = {}
 ): { profile?: Profile; rule?: FileRule; problems: string[] } {
   const problems: string[] = [];
-  const firmware = scan.udta.FIRM;
+  const firmware = firmwareOf(scan);
   const garmin = garminInfo(scan);
   const writer = djiWriter(scan);
-  if (!firmware && !garmin?.model && !writer) {
+  const insta = scan.insta360?.info;
+  if (!firmware && !garmin?.model && !writer && !insta?.model) {
     problems.push(
-      `unknown camera: no udta FIRM, Garmin model or writer tag (udta keys: ${scan.udtaKeys.join(',') || 'none'}; moov keys: ${scan.moovKeys.join(',')}; uuids: ${scan.uuids.map((u) => `${u.at}:${u.usertype}`).join(',') || 'none'})`
+      `unknown camera: no udta FIRM, Garmin model, writer tag or Insta360 model (udta keys: ${scan.udtaKeys.join(',') || 'none'}; moov keys: ${scan.moovKeys.join(',')}; uuids: ${scan.uuids.map((u) => `${u.at}:${u.usertype}`).join(',') || 'none'})`
     );
     return { problems };
   }
@@ -687,11 +829,13 @@ export function checkFile(
       family
         ? `new firmware ${firmware} for known model ${family.model} (${family.id})`
         : `unknown camera: ${
-            firmware
-              ? `firmware ${firmware}`
-              : garmin?.model
-                ? `Garmin model ${garmin.model}`
-                : `writer ${JSON.stringify(writer)}, udta keys ${scan.udtaKeys.join(',')}, SRT ${hints.srt ? hints.srt.format : 'none'}`
+            insta?.model
+              ? `Insta360 model ${JSON.stringify(insta.model)}, firmware ${firmware}`
+              : firmware
+                ? `firmware ${firmware}`
+                : garmin?.model
+                  ? `Garmin model ${garmin.model}`
+                  : `writer ${JSON.stringify(writer)}, udta keys ${scan.udtaKeys.join(',')}, SRT ${hints.srt ? hints.srt.format : 'none'}`
           }`
     );
     return { problems };
@@ -754,8 +898,15 @@ export function checkFile(
       );
     }
   }
-  if (profile.linkKey && !linkKeyValue(profile, scan))
+  if (profile.linkKey === 'SEGMENT') {
+    if (!linkKeyOf(profile, scan))
+      problems.push(
+        `link key SEGMENT: no serial or first segment in the trailer (${JSON.stringify(insta?.segment)})`
+      );
+  } else if (profile.linkKey && !linkKeyValue(profile, scan))
     problems.push(`link key ${profile.linkKey} missing or zero`);
+  if (profile.insta360Model)
+    problems.push(...checkInsta360(profile, rule, scan, name));
   if (profile.garminGps === 'empty') {
     const text = scan.tracks.filter((t) => t.handler === 'text');
     if (garmin?.gpsRecords) {
@@ -775,4 +926,63 @@ export function checkFile(
     problems.push('no mvhd or zero duration');
 
   return { profile, rule, problems };
+}
+
+// what the Insta360 trailer says should agree with the file's name and mvhd
+function checkInsta360(
+  profile: Profile,
+  rule: FileRule,
+  scan: Scan,
+  name: CameraName | null
+): string[] {
+  const problems: string[] = [];
+  const t = scan.insta360;
+  if (!t) return ['no Insta360 trailer'];
+  if (!(profile.insta360Trailer ?? []).includes(t.version))
+    problems.push(
+      `Insta360 trailer version ${t.version} not in [${profile.insta360Trailer}]`
+    );
+  const info = t.info;
+  if (!info)
+    return [...problems, 'Insta360 trailer has no info record (0x101)'];
+  if (name?.localTime && info.localStart !== name.localTime)
+    problems.push(
+      `trailer local start ${info.localStart} != the filename's ${name.localTime}`
+    );
+  const seg = info.segment;
+  if (seg) {
+    // even in a VID, odd in its LRV
+    const proxy = seg.code % 2 === 1;
+    if (proxy !== (rule.role === 'proxy'))
+      problems.push(
+        `trailer segment code ${seg.code} doesn't fit a ${rule.role}`
+      );
+    const first = insta360First(scan);
+    if (!first)
+      problems.push(
+        `trailer first segment ${JSON.stringify(seg.first)} isn't a VID path`
+      );
+    else if (
+      name &&
+      seg.code < 2 &&
+      (first.localTime !== name.localTime || first.number !== name.fileNumber)
+    )
+      problems.push(
+        `first segment ${first.stem}, but this is segment 1 (${name.cameraName})`
+      );
+    else if (name && seg.code >= 2 && first.localTime >= (name.localTime ?? ''))
+      problems.push(
+        `first segment ${first.stem} doesn't start before ${name.cameraName}`
+      );
+  }
+  if (!info.startUtc) problems.push('Insta360 trailer has no UTC start');
+  else if (scan.mvhd?.created) {
+    const d =
+      (Date.parse(scan.mvhd.created + 'Z') - Date.parse(info.startUtc)) / 1000;
+    if (Math.abs(d) > INSTA360_MVHD_S)
+      problems.push(
+        `mvhd ${scan.mvhd.created} is ${d}s from the trailer's start ${info.startUtc}`
+      );
+  }
+  return problems;
 }

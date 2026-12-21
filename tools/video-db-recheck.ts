@@ -17,10 +17,11 @@ import {
   cameraKeyValue,
   checkFile,
   findProfile,
-  linkKeyValue,
+  linkKeyOf,
   mvhdClock,
   mvhdTime,
   parseCameraName,
+  resolveName,
 } from './videodb/profiles';
 import { ACCEPTED } from './videodb/accepted';
 
@@ -100,7 +101,7 @@ export default async function (argv: Args) {
     const meta = JSON.parse(row.meta);
     const scan = meta.scan as Scan | undefined;
     const ext = path.extname(row.first_name).toLowerCase();
-    const name = parseCameraName(row.first_name);
+    let name = parseCameraName(row.first_name);
     const at = (reason: string) => {
       add(reason, row.first_path);
       flagged.add(row.id);
@@ -132,6 +133,7 @@ export default async function (argv: Args) {
     }
 
     const { profile, rule, problems } = checkFile(scan, ext, name, {});
+    name = resolveName(profile, scan, name);
     // GPS9 and GPSU should agree where a camera writes both
     const gps9Start = scan.gps?.gps9Lock?.fileStartUtc;
     const gpsuStart = scan.gps && gpsuFileStart(scan.gps);
@@ -187,7 +189,7 @@ export default async function (argv: Args) {
     let linkKey: string | null = null;
     let pairKey: string;
     if (profile.linkKey) {
-      linkKey = `gopro-${profile.linkKey.toLowerCase()}:${linkKeyValue(profile, scan)}`;
+      linkKey = linkKeyOf(profile, scan);
       pairKey = `${linkKey}#${name.chapter}`;
     } else if (profile.pairBy === 'directory') {
       pairKey = `${path.dirname(row.first_path)}/${name.cameraName}`;

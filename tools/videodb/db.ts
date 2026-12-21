@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS file (
   pair_key          TEXT,               -- shared by a chapter and its proxy
   firmware          TEXT,
   brand             TEXT,
-  camera_start      TEXT,               -- mvhd creation time as written, no zone
+  camera_start      TEXT,               -- mvhd creation time as written, no zone (Insta360: the trailer's ms start)
   camera_clock      TEXT,               -- utc | local: which clock camera_start is in
   camera_start_utc  TEXT,               -- camera_start as UTC, when camera_clock is utc
   duration_s        REAL,
@@ -40,9 +40,9 @@ CREATE TABLE IF NOT EXISTS file (
   height            INTEGER,
   fps               REAL,
   has_gpmf          INTEGER NOT NULL,
-  start_lat         REAL,               -- where it started: GoPro GPS lock, DJI SRT first fix
+  start_lat         REAL,               -- where it started: GoPro GPS lock, Insta360 GPS row at the start, DJI SRT first fix
   start_lon         REAL,
-  camera_local_start TEXT,              -- local wall time the camera writes too (Garmin header, DJI SRT)
+  camera_local_start TEXT,              -- local wall time the camera writes too (Garmin header, DJI SRT, Insta360 trailer)
   meta              TEXT NOT NULL,      -- JSON: the full scan
   extractor_version INTEGER NOT NULL
 );
@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS camera (
 
 CREATE TABLE IF NOT EXISTS recording (
   id         TEXT PRIMARY KEY,          -- r_<uuidv7>
-  link_key   TEXT UNIQUE,               -- gopro-gumi:… | gopro-muid:… | gopro-cpid:…; null without one
+  link_key   TEXT UNIQUE,               -- gopro-gumi:… | gopro-muid:… | gopro-cpid:… | insta360-segment:…; null without one
   camera_key TEXT
 );
 
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS recording_member (
   role          TEXT NOT NULL,          -- chapter | proxy
   chapter_index INTEGER,
   file_number   TEXT,
-  evidence      TEXT NOT NULL           -- gumi | muid | cpid | pair | none
+  evidence      TEXT NOT NULL           -- gumi | muid | cpid | segment | pair | none
 );
 
 CREATE TABLE IF NOT EXISTS file_relation (

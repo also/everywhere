@@ -185,8 +185,7 @@ export default async function (argv: Args) {
         .prepare('SELECT * FROM file_location ORDER BY seen_at')
         .all() as Row[]) {
         const known = q.location.get(l.path as string) as
-          | { file_id: string }
-          | undefined;
+          { file_id: string } | undefined;
         if (known) {
           report(
             `location ${l.path} already present (file ${known.file_id}; this input says ${l.file_id})`
@@ -387,7 +386,14 @@ export function checkMembers(
     for (const self of all) {
       const profile = PROFILES.find((p) => p.id === self.profile);
       const rule = profile?.files[path.extname(self.first_name).toLowerCase()];
-      const name = parseCameraName(self.first_name);
+      // chapter and file number as stored: for some cameras (Insta360) they
+      // come from inside the file, not its name
+      const parsed = parseCameraName(self.first_name);
+      const name = parsed && {
+        ...parsed,
+        chapter: self.chapter_index,
+        fileNumber: self.file_number,
+      };
       if (!profile || !rule || !name) {
         problems.add(
           `${self.first_path}: no current profile, rule or name (${self.profile})`

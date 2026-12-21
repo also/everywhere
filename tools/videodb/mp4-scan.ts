@@ -3,6 +3,7 @@
 // there (box layout, tracks, udta children, GPMF) and leaves judging to the
 // camera profiles.
 import fs from 'fs';
+import { Insta360Trailer, readInsta360Trailer } from './insta360';
 
 export class ScanError extends Error {}
 
@@ -58,18 +59,38 @@ function parseBoxHeader(
   return { type, offset, size, headerSize };
 }
 
-export function topLevelBoxes(r: FileReader): {
+// the largest run of zeros allowed between the last box and a trailer
+const MAX_PADDING = 64 * 1024;
+
+// Boxes up to `end`: the file's end, or where a vendor trailer starts
+// (Insta360). Before a trailer, zeros after the last box are padding.
+export function topLevelBoxes(
+  r: FileReader,
+  end = r.size
+): {
   boxes: BoxInfo[];
   truncated: boolean;
 } {
   const boxes: BoxInfo[] = [];
   let off = 0;
-  while (off + 8 <= r.size) {
-    const box = parseBoxHeader(r.read(off, 16), 0, off, r.size);
+  while (off + 8 <= end) {
+    const h = r.read(off, 16);
+    if (end < r.size && h.readUInt32BE(0) === 0 && h.readUInt32BE(4) === 0) {
+      const len = end - off;
+      if (len > MAX_PADDING || r.read(off, len).some((b) => b !== 0)) {
+        throw new ScanError(
+          `${len} bytes before the trailer at ${end} aren't zero padding`
+        );
+      }
+      boxes.push({ type: 'pad', offset: off, size: len, headerSize: 0 });
+      off = end;
+      break;
+    }
+    const box = parseBoxHeader(h, 0, off, end);
     boxes.push(box);
     off += box.size;
   }
-  return { boxes, truncated: off !== r.size };
+  return { boxes, truncated: off !== end };
 }
 
 // children of an in-memory box body
@@ -747,6 +768,8 @@ export type Scan = {
   // their metadata in these
   uuids: UuidBox[];
   gps: GpsInfo | null;
+  // the Insta360 trailer, for files that end with one
+  insta360?: Insta360Trailer | null;
   reads: number;
   bytesRead: number;
 };
@@ -754,7 +777,15 @@ export type Scan = {
 const MAX_MOOV = 64 * 1024 * 1024;
 
 export function scanFile(r: FileReader, { gps = true } = {}): Scan {
-  const { boxes, truncated } = topLevelBoxes(r);
+  const insta360 = readInsta360Trailer(r);
+  const { boxes, truncated } = topLevelBoxes(r, insta360?.instOffset);
+  if (insta360)
+    boxes.push({
+      type: 'inst',
+      offset: insta360.instOffset,
+      size: r.size - insta360.instOffset,
+      headerSize: 8,
+    });
   const scan: Scan = {
     size: r.size,
     layout: boxes.map((b) => b.type),
@@ -771,6 +802,7 @@ export function scanFile(r: FileReader, { gps = true } = {}): Scan {
     moovKeys: [],
     uuids: [],
     gps: null,
+    ...(insta360 ? { insta360 } : {}),
     reads: 0,
     bytesRead: 0,
   };
