@@ -869,7 +869,7 @@ function adjacencyProblem(
   return null;
 }
 
-function checkRecording(
+export function checkRecording(
   rec: { id: string; camera_key: string },
   members: MemberRow[],
   cameraKey: string | null,
@@ -909,7 +909,7 @@ function checkRecording(
 
 // A time-contiguous adjacent chapter in a different recording means the link
 // key isn't shared across chapters for this camera.
-function checkNeighbours(
+export function checkNeighbours(
   stmt: { all: (...args: unknown[]) => unknown[] },
   recordingId: string | undefined,
   cameraKey: string | null,
