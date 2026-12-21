@@ -11,7 +11,7 @@ There is **one** catalogue, and imports run on the Mac mini:
 - **Database:** `~/video-db/video-explore.sqlite` on the mini. Always pass it with `--db`. Don't make copies, backups or per-machine databases.
 - **Exclude list:** `~/video-db/exclude.txt`, next to the database: footage that will never be imported. Pass it with `--exclude-from` on every run.
 - **Held back:** `~/video-db/held-back.txt` is a second exclude list, for files waiting on a decision; the open questions are at the top. Pass it as a second `--exclude-from` on every run. Don't decide them yourself: they're deferred.
-- **Footage:** the Synology `Media` share, mounted at `/Volumes/Media`. Copy footage from SD cards or other removable media onto the share (for example under `Import/`) before importing it, so every stored path stays readable.
+- **Footage:** the Synology `Media` share, mounted at `/Volumes/Media`.
 
 To see which folders are already in the catalogue:
 
