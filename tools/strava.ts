@@ -83,6 +83,11 @@ function streamsToGeoJson(streams: StreamsByType): TripGeoJSON | undefined {
     ]);
   });
 
+  const lines = coordinates.filter((line) => line.length >= 2);
+  if (!lines.length) {
+    return;
+  }
+
   return {
     type: 'FeatureCollection',
     features: [
@@ -95,7 +100,7 @@ function streamsToGeoJson(streams: StreamsByType): TripGeoJSON | undefined {
         },
         geometry: {
           type: 'MultiLineString',
-          coordinates: coordinates,
+          coordinates: lines,
         },
       },
     ],
